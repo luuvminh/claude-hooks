@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Stop hook: changed code must get a /ponytail-review before Claude says it is done.
 
-Checks every repo of the session (the opened repo, or the git repos one level
-below the session folder) that does not ship its own ponytail-gate. Scope per
+Checks the repos of the session (the opened repo, or the git repos one level
+below the session folder) that do not ship their own ponytail-gate AND that this
+session edited (Edit/Write/NotebookEdit in its transcript). A repo another session
+left half-done is not this session's business (Max 06/12/2026). Scope per
 repo = changed or new code files versus the remote default branch, minus
 .claude/skills/* and globs in <repo>/.claude/ponytail-skip. No repo, no remote
 or no code change = silent pass. The stamp lives in ~/.claude, never in the repo.
@@ -70,6 +72,30 @@ def targets():
     return [r for r in repos.covered_repos() if "ponytail-gate" not in repos.settings_text(r)]
 
 
+def edited_files(transcript):
+    """Absolute paths this session changed with Edit/Write/NotebookEdit; None = transcript unreadable."""
+    try:
+        lines = open(transcript, encoding="utf-8")
+    except (OSError, TypeError):
+        return None
+    out = set()
+    for line in lines:
+        if '"tool_use"' not in line:
+            continue
+        msg = repos.load_json(line).get("message")
+        for c in (msg.get("content") if isinstance(msg, dict) else None) or []:
+            if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                f = (c.get("input") or {}).get("file_path") or (c.get("input") or {}).get("notebook_path")
+                if f:
+                    out.add(os.path.realpath(f))
+    return out
+
+
+def touched(repo, edited):
+    root = os.path.realpath(repo) + os.sep
+    return edited is None or any(f.startswith(root) for f in edited)
+
+
 def main():
     if "--stamp" in sys.argv:
         os.makedirs(STATE, exist_ok=True)
@@ -78,10 +104,14 @@ def main():
             open(stamp_path(repo), "w").write(fp)
             print("ponytail-stamp: %s, %d file(s) reviewed" % (repo, len(files)))
         return
-    if repos.load_json(sys.stdin.read()).get("stop_hook_active"):
+    data = repos.load_json(sys.stdin.read())
+    if data.get("stop_hook_active"):
         return
+    edited = edited_files(data.get("transcript_path"))
     lines = []
     for repo in targets():
+        if not touched(repo, edited):
+            continue
         files, fp = fingerprint(repo)
         sp = stamp_path(repo)
         if not fp or (os.path.isfile(sp) and open(sp).read().strip() == fp):
